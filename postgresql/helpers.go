@@ -588,7 +588,7 @@ func pgLockRole(txn *sql.Tx, role string) error {
 	}
 
 	if _, err := txn.Exec(
-		"SELECT pg_advisory_xact_lock(member::bigint) FROM pg_auth_members JOIN pg_roles ON roleid = pg_roles.oid WHERE rolname = $1",
+		"SELECT pg_advisory_xact_lock(member::bigint) FROM pg_auth_members JOIN pg_roles ON roleid = pg_roles.oid WHERE rolname = $1 ORDER BY member",
 		role,
 	); err != nil {
 		return fmt.Errorf("could not get advisory lock for members of role %s: %w", role, err)

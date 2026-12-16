@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -724,12 +725,7 @@ func resourcePostgreSQLRoleUpdate(db *DBConnection, d *schema.ResourceData) erro
 		return err
 	}
 
-	// applying roles: let's revoke all / grant the right ones
-	if err = revokeRoles(txn, d); err != nil {
-		return err
-	}
-
-	if err = grantRoles(txn, d); err != nil {
+	if err = updateRoleMemberships(txn, d); err != nil {
 		return err
 	}
 
@@ -986,42 +982,50 @@ func setRoleValidUntil(txn *sql.Tx, d *schema.ResourceData) error {
 	return nil
 }
 
-func revokeRoles(txn *sql.Tx, d *schema.ResourceData) error {
+// updateRoleMemberships only touches memberships that differ from the config:
+// revoking and re-granting unchanged ones deadlocks concurrent role updates.
+func updateRoleMemberships(txn *sql.Tx, d *schema.ResourceData) error {
 	role := d.Get(roleNameAttr).(string)
 
-	query := `SELECT pg_get_userbyid(roleid)
+	var granted []string
+	if err := txn.QueryRow(`SELECT COALESCE(array_agg(pg_get_userbyid(roleid)::text), '{}')
 		FROM pg_catalog.pg_auth_members members
 		JOIN pg_catalog.pg_roles ON members.member = pg_roles.oid
-		WHERE rolname = $1`
-
-	rows, err := txn.Query(query, role)
-	if err != nil {
+		WHERE rolname = $1`, role).Scan(pq.Array(&granted)); err != nil {
 		return fmt.Errorf("could not get roles list for role %s: %w", role, err)
 	}
-	defer func() {
-		if err := rows.Close(); err != nil {
-			log.Printf("error closing rows: %v", err)
-		}
-	}()
 
-	grantedRoles := []string{}
-	for rows.Next() {
-		var grantedRole string
-
-		if err = rows.Scan(&grantedRole); err != nil {
-			return fmt.Errorf("could not scan role name for role %s: %w", role, err)
-		}
-		// We cannot revoke directly here as it shares the same cursor (with Tx)
-		// and rows.Next seems to retrieve result row by row.
-		// see: https://github.com/lib/pq/issues/81
-		grantedRoles = append(grantedRoles, grantedRole)
+	var wanted []string
+	for _, r := range d.Get("roles").(*schema.Set).List() {
+		wanted = append(wanted, r.(string))
 	}
 
-	for _, grantedRole := range grantedRoles {
-		query = fmt.Sprintf("REVOKE %s FROM %s", pq.QuoteIdentifier(grantedRole), pq.QuoteIdentifier(role))
+	var toRevoke, toGrant []string
+	for _, r := range granted {
+		if !slices.Contains(wanted, r) && !slices.Contains(toRevoke, r) {
+			toRevoke = append(toRevoke, r)
+		}
+	}
+	for _, r := range wanted {
+		if !slices.Contains(granted, r) {
+			toGrant = append(toGrant, r)
+		}
+	}
 
+	if err := pgLockRoleMemberships(txn, slices.Concat(toRevoke, toGrant)); err != nil {
+		return err
+	}
+
+	for _, r := range toRevoke {
+		query := fmt.Sprintf("REVOKE %s FROM %s", pq.QuoteIdentifier(r), pq.QuoteIdentifier(role))
 		if _, err := txn.Exec(query); err != nil {
-			return fmt.Errorf("could not revoke role %s from %s: %w", string(grantedRole), role, err)
+			return fmt.Errorf("could not revoke role %s from %s: %w", r, role, err)
+		}
+	}
+	for _, r := range toGrant {
+		query := fmt.Sprintf("GRANT %s TO %s", pq.QuoteIdentifier(r), pq.QuoteIdentifier(role))
+		if _, err := txn.Exec(query); err != nil {
+			return fmt.Errorf("could not grant role %s to %s: %w", r, role, err)
 		}
 	}
 
